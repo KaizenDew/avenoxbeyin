@@ -99,6 +99,12 @@ def __getattr__(name):
     return globals()[name]
 
 
+def rate_limit_hint(seconds):
+    # A wait of zero or over a day is a missing header or a wrong local clock.
+    wait = 'Yaklaşık ' + str(math.ceil(seconds / 60)) + ' dakika' if 0 < seconds <= DAY else 'Bir saat'
+    return "GitHub'ın bu ağ için istek sınırı doldu. " + wait + ' sonra aynı komutu yeniden çalıştır.'
+
+
 def request_bytes(url, limit, etag=None):
     headers = {'Accept': 'application/vnd.github+json' if url == OFFICIAL else 'application/octet-stream',
                'User-Agent': 'avenoxbeyin-updater'}
@@ -123,7 +129,12 @@ def request_bytes(url, limit, etag=None):
                 if not math.isfinite(retry): retry = 0
             except (ValueError, TypeError):
                 pass
-            raise ReleaseError('http_' + str(exc.code), max(0, retry)) from None
+            error = ReleaseError('http_' + str(exc.code), max(0, retry))
+            # GitHub sends X-RateLimit-Reset with every answer; only these say that the limit was reached.
+            if exc.code == 429 or exc.code == 403 and (exc.headers.get('Retry-After')
+                                                       or exc.headers.get('X-RateLimit-Remaining') == '0'):
+                error.beyin_hint = rate_limit_hint(error.retry_after)
+            raise error from None
     except (OSError, urllib.error.URLError):
         raise ReleaseError('network_unavailable') from None
 

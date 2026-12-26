@@ -153,6 +153,63 @@ class ReleasesTest(unittest.TestCase):
             with self.assertRaisesRegex(releases.ReleaseError, '^network_unavailable$'):
                 releases.request_bytes(releases.OFFICIAL, 1024)
 
+    def refused(self, code, headers):
+        error = urllib.error.HTTPError(releases.OFFICIAL, code, 'PRIVATE', headers, io.BytesIO(b'PRIVATE'))
+        with patch.object(releases.urllib.request, 'build_opener') as builder, patch.object(releases.time, 'time', return_value=1000):
+            builder.return_value.open.side_effect = error
+            with self.assertRaises(releases.ReleaseError) as caught:
+                releases.request_bytes(releases.OFFICIAL, 1024)
+        self.assertEqual(str(caught.exception), 'http_' + str(code))
+        return getattr(caught.exception, 'beyin_hint', None)
+
+    def test_rate_limit_says_when_to_try_again(self):
+        for code, headers, wait in (
+                (403, {'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset': '2441'}, 'Yaklaşık 25 dakika sonra'),
+                (429, {'Retry-After': '30'}, 'Yaklaşık 1 dakika sonra'),
+                (429, {}, 'Bir saat sonra'),
+                (403, {'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset': 'bozuk'}, 'Bir saat sonra'),
+                (403, {'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset': '900'}, 'Bir saat sonra'),
+                (403, {'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset': '9999999'}, 'Bir saat sonra')):
+            with self.subTest(code=code, headers=headers):
+                hint = self.refused(code, headers)
+                self.assertIn('istek sınırı', hint or '')
+                self.assertIn(wait, hint)
+                self.assertNotIn('PRIVATE', hint)
+
+    def test_other_http_errors_are_not_called_a_rate_limit(self):
+        # GitHub sends X-RateLimit-Reset with every answer, so the reset time alone proves nothing.
+        for code, headers in ((403, {'X-RateLimit-Remaining': '42', 'X-RateLimit-Reset': '2441'}), (403, {}),
+                              (404, {'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset': '2441'}),
+                              (503, {'Retry-After': '120'})):
+            with self.subTest(code=code, headers=headers):
+                self.assertIsNone(self.refused(code, headers))
+
+    def test_update_check_prints_the_rate_limit_hint(self):
+        self.assertEqual(install(self.vault, self.state, self.env).returncode, 0)
+        script = textwrap.dedent("""
+            import io, runpy, sys, time, urllib.error, urllib.request
+            class Limited:
+                def open(self, request, timeout):
+                    headers = {'X-RateLimit-Remaining': '0', 'X-RateLimit-Reset': str(time.time() + 1470)}
+                    raise urllib.error.HTTPError(request.full_url, 403, 'PRIVATE', headers, io.BytesIO())
+            urllib.request.build_opener = lambda *handlers: Limited()
+            sys.argv = sys.argv[1:]
+            runpy.run_path(sys.argv[0], run_name='__main__')
+        """)
+        runner = self.root / 'limited.py'
+        runner.write_text(script, encoding='utf-8')
+        before = snapshot(self.vault)
+        for options in (['--check'], ['--check', '--metadata-only'], []):
+            for form in ('--human', '--json'):
+                with self.subTest(options=options, form=form):
+                    result = run_python(runner, [self.vault / 'beyin.py', 'update', *options, form], self.vault, self.env)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    text = result.stderr.decode('utf-8')
+                    if form == '--json': text = json.loads(text)['hint']
+                    else: self.assertIn('http_403', text)
+                    self.assertIn('Yaklaşık 25 dakika sonra', text)
+        self.assertEqual(snapshot(self.vault), before)
+
     def test_304_preserves_release_and_renews_cadence(self):
         self.seed_cache()
         with patch.object(releases, 'fetch_metadata', return_value=(None, '"synthetic-etag"')) as fetch:
